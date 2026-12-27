@@ -1,5 +1,6 @@
 mod btrfs;
 mod lsblk;
+pub mod sizing;
 
 use anyhow::Result;
 
