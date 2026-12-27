@@ -106,6 +106,12 @@ let subvolumeSizes = new Map<string, number>();
 let currentPlan: MigrationPlan | null = null;
 let currentPlanSafe = false;
 let executing = false;
+let busy = false;
+// Resolves once every candidate subvolume's size has been measured. The
+// subvolume step renders immediately without waiting for this — only the
+// transition into the review step needs to await it, since building a plan
+// requires every selected subvolume's size to already be known.
+let sizesFetchPromise: Promise<void> | null = null;
 
 function formatBytes(bytes: number): string {
   const units = ["B", "KB", "MB", "GB", "TB"];
@@ -179,9 +185,19 @@ function renderDestinationStep() {
   }
 }
 
-async function renderSubvolumeStep() {
+function subvolumeCardMarkup(subvol: BtrfsSubvolume, isRequired: boolean): string {
+  const size = subvolumeSizes.get(subvol.mountpoint);
+  const sizeText = size === undefined ? "<span class='measuring'>measuring…</span>" : formatBytes(size);
+  return `
+    <strong>${subvol.subvol_path}</strong> mounted at <code>${subvol.mountpoint}</code>
+    ${isRequired ? "<span class='muted'> (required)</span>" : ""}<br>
+    <span class="muted size-text">${sizeText}</span>
+  `;
+}
+
+/** Renders the picker instantly; sizes fill in as they arrive rather than blocking the step transition on them. */
+function renderSubvolumeStep() {
   const list = document.querySelector<HTMLDivElement>("#subvolume-list")!;
-  list.innerHTML = "<p class='muted'>Estimating sizes…</p>";
 
   const candidates = candidateSubvolumes();
   if (selectedSubvolumePaths.size === 0) {
@@ -190,22 +206,18 @@ async function renderSubvolumeStep() {
     }
   }
 
-  if (subvolumeSizes.size === 0) {
-    const mountpoints = candidates.map((s) => s.mountpoint);
-    const sizes = await invoke<Record<string, number>>("estimate_subvolume_sizes", { mountpoints });
-    subvolumeSizes = new Map(Object.entries(sizes));
-  }
-
   list.innerHTML = "";
   for (const subvol of candidates) {
     const card = document.createElement("label");
     card.className = "card";
+    card.dataset.mountpoint = subvol.mountpoint;
 
+    const isRequired = subvol.subvol_path === "/@" && subvol.mountpoint === "/";
     const input = document.createElement("input");
     input.type = "checkbox";
     input.value = subvol.subvol_path;
     input.checked = selectedSubvolumePaths.has(subvol.subvol_path);
-    input.disabled = subvol.subvol_path === "/@" && subvol.mountpoint === "/"; // root is mandatory
+    input.disabled = isRequired; // root is mandatory
     if (input.disabled) input.checked = true;
     input.addEventListener("change", () => {
       if (input.checked) selectedSubvolumePaths.add(subvol.subvol_path);
@@ -213,19 +225,31 @@ async function renderSubvolumeStep() {
       renderFitMeter();
     });
 
-    const size = subvolumeSizes.get(subvol.mountpoint) ?? 0;
     const label = document.createElement("div");
-    label.innerHTML = `
-      <strong>${subvol.subvol_path}</strong> mounted at <code>${subvol.mountpoint}</code>
-      ${input.disabled ? "<span class='muted'> (required)</span>" : ""}<br>
-      <span class="muted">${formatBytes(size)}</span>
-    `;
+    label.innerHTML = subvolumeCardMarkup(subvol, isRequired);
 
     card.append(input, label);
     list.append(card);
   }
 
   renderFitMeter();
+
+  if (subvolumeSizes.size < candidates.length) {
+    const stillMissing = candidates.filter((s) => !subvolumeSizes.has(s.mountpoint)).map((s) => s.mountpoint);
+    sizesFetchPromise = invoke<Record<string, number>>("estimate_subvolume_sizes", { mountpoints: stillMissing })
+      .then((sizes) => {
+        for (const [mountpoint, bytes] of Object.entries(sizes)) subvolumeSizes.set(mountpoint, bytes);
+        // Only re-render rows still on screen — the user may have moved on already.
+        for (const subvol of candidates) {
+          const card = list.querySelector<HTMLElement>(`[data-mountpoint="${CSS.escape(subvol.mountpoint)}"] div`);
+          if (card) card.innerHTML = subvolumeCardMarkup(subvol, subvol.subvol_path === "/@" && subvol.mountpoint === "/");
+        }
+        renderFitMeter();
+      })
+      .catch((e) => setError(String(e)));
+  } else {
+    sizesFetchPromise = null;
+  }
 }
 
 function renderFitMeter() {
@@ -280,6 +304,7 @@ async function renderReviewStep() {
     const plan = await invoke<MigrationPlan>("build_migration_plan", {
       destination: selectedDestination,
       subvolumes: Array.from(selectedSubvolumePaths),
+      sizes: Object.fromEntries(subvolumeSizes),
     });
     const validation = await invoke<ValidationReport>("validate_migration_plan", { plan });
     const steps = await invoke<StepPreview[]>("preview_migration_steps", { plan });
@@ -381,12 +406,20 @@ function showStep(step: StepName) {
     document.querySelector<HTMLElement>(`#step-${name}`)!.hidden = name !== step;
     document.querySelector<HTMLButtonElement>(`.step-tab[data-step="${name}"]`)!.classList.toggle("active", name === step);
   }
-  document.querySelector<HTMLButtonElement>("#back-btn")!.disabled = step === STEPS[0] || executing;
+  document.querySelector<HTMLButtonElement>("#back-btn")!.disabled = step === STEPS[0] || executing || busy;
   document.querySelector<HTMLButtonElement>("#next-btn")!.hidden = step === "review";
-  document.querySelector<HTMLButtonElement>("#next-btn")!.disabled = false;
+  document.querySelector<HTMLButtonElement>("#next-btn")!.disabled = busy;
+}
+
+function setBusy(value: boolean) {
+  busy = value;
+  document.body.classList.toggle("busy", value);
+  document.querySelector<HTMLButtonElement>("#next-btn")!.disabled = value;
+  document.querySelector<HTMLButtonElement>("#back-btn")!.disabled = value || currentStep === STEPS[0] || executing;
 }
 
 async function goNext() {
+  if (busy) return;
   const index = STEPS.indexOf(currentStep);
   if (currentStep === "destination") {
     if (!selectedDestination) {
@@ -394,7 +427,7 @@ async function goNext() {
       return;
     }
     showStep("subvolumes");
-    await renderSubvolumeStep();
+    renderSubvolumeStep(); // renders instantly; size fetches continue in the background
     return;
   }
   if (currentStep === "subvolumes") {
@@ -402,14 +435,22 @@ async function goNext() {
       setError("Select at least the root subvolume.");
       return;
     }
-    showStep("review");
-    await renderReviewStep();
+    setBusy(true);
+    try {
+      // Only waits if a size fetch is still in flight — a no-op once it's settled.
+      if (sizesFetchPromise) await sizesFetchPromise;
+      showStep("review");
+      await renderReviewStep();
+    } finally {
+      setBusy(false);
+    }
     return;
   }
   if (index < STEPS.length - 1) showStep(STEPS[index + 1]);
 }
 
 function goBack() {
+  if (busy) return;
   const index = STEPS.indexOf(currentStep);
   if (index > 0) showStep(STEPS[index - 1]);
 }

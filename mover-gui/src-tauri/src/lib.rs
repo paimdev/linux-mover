@@ -16,10 +16,14 @@ fn discover_system() -> Result<DiscoveryReport, String> {
     mover_core::discovery::discover().map_err(|e| e.to_string())
 }
 
+/// Builds a plan from sizes the frontend already fetched via
+/// `estimate_subvolume_sizes` — never re-runs `du`. The subvolume picker
+/// step already pays that cost once; redoing it here would double the wait
+/// for no reason.
 #[tauri::command]
-fn build_migration_plan(destination: String, subvolumes: Vec<String>) -> Result<MigrationPlan, String> {
+fn build_migration_plan(destination: String, subvolumes: Vec<String>, sizes: HashMap<String, u64>) -> Result<MigrationPlan, String> {
     let report = mover_core::discovery::discover().map_err(|e| e.to_string())?;
-    mover_core::plan::plan_migration(&report, &subvolumes, &destination).map_err(|e| e.to_string())
+    mover_core::plan::build_plan(&report, &subvolumes, &destination, &sizes).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -30,17 +34,27 @@ fn validate_migration_plan(plan: MigrationPlan) -> Result<ValidationReport, Stri
 }
 
 /// Best-effort `du`-based size per requested mountpoint, used to drive the
-/// subvolume picker's live fit meter before a plan is actually built.
+/// subvolume picker's live fit meter before a plan is actually built. Each
+/// mountpoint is scanned concurrently — `du` over a large tree (e.g. a
+/// 600GB+ /home) can take several seconds, and running N of them serially
+/// means paying the sum of all of them instead of just the slowest one.
 #[tauri::command]
 fn estimate_subvolume_sizes(mountpoints: Vec<String>) -> Result<HashMap<String, u64>, String> {
-    mountpoints
-        .into_iter()
-        .map(|mountpoint| {
-            mover_core::discovery::sizing::estimate_subvolume_size(&mountpoint)
-                .map(|bytes| (mountpoint, bytes))
-                .map_err(|e| e.to_string())
-        })
-        .collect()
+    std::thread::scope(|scope| {
+        mountpoints
+            .into_iter()
+            .map(|mountpoint| {
+                scope.spawn(move || {
+                    mover_core::discovery::sizing::estimate_subvolume_size(&mountpoint)
+                        .map(|bytes| (mountpoint, bytes))
+                        .map_err(|e| e.to_string())
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|handle| handle.join().unwrap_or_else(|_| Err("size estimation thread panicked".to_string())))
+            .collect()
+    })
 }
 
 #[derive(Serialize)]

@@ -166,6 +166,43 @@ header h1 {
   margin-right: 0.5rem;
 }
 
+body.busy {
+  cursor: wait;
+}
+
+body.busy .wizard-footer button:not(:disabled) {
+  cursor: wait;
+}
+
+.measuring {
+  display: inline-block;
+  color: #999;
+  font-style: italic;
+}
+
+.measuring::after {
+  content: "";
+  display: inline-block;
+  width: 0.6em;
+  text-align: left;
+  animation: ellipsis 1.2s steps(4, end) infinite;
+}
+
+@keyframes ellipsis {
+  0% {
+    content: "";
+  }
+  25% {
+    content: ".";
+  }
+  50% {
+    content: "..";
+  }
+  75% {
+    content: "...";
+  }
+}
+
 .log-entry.log-failed {
   background: #fdecea;
 }
