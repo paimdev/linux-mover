@@ -1,14 +1,76 @@
-// Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
+use std::collections::HashMap;
+
+use mover_core::model::DiscoveryReport;
+use mover_core::plan::{MigrationPlan, ValidationReport, DEFAULT_CAPACITY_HEADROOM_RATIO};
+use serde::Serialize;
+
+/// Read-only: lists disks/partitions/mounted btrfs subvolumes. No privilege
+/// escalation needed or used anywhere in this module — every command here
+/// is discovery/planning/preview only. Real destructive execution (M5/M6)
+/// is a separate, privilege-escalated path through mover-cli.
 #[tauri::command]
-fn greet(name: &str) -> String {
-    format!("Hello, {}! You've been greeted from Rust!", name)
+fn discover_system() -> Result<DiscoveryReport, String> {
+    mover_core::discovery::discover().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn build_migration_plan(destination: String, subvolumes: Vec<String>) -> Result<MigrationPlan, String> {
+    let report = mover_core::discovery::discover().map_err(|e| e.to_string())?;
+    mover_core::plan::plan_migration(&report, &subvolumes, &destination).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn validate_migration_plan(plan: MigrationPlan) -> Result<ValidationReport, String> {
+    let report = mover_core::discovery::discover().map_err(|e| e.to_string())?;
+    mover_core::plan::validate_plan(&report, &plan, DEFAULT_CAPACITY_HEADROOM_RATIO)
+        .ok_or_else(|| format!("destination disk {} was not found on this system", plan.destination_disk_path))
+}
+
+/// Best-effort `du`-based size per requested mountpoint, used to drive the
+/// subvolume picker's live fit meter before a plan is actually built.
+#[tauri::command]
+fn estimate_subvolume_sizes(mountpoints: Vec<String>) -> Result<HashMap<String, u64>, String> {
+    mountpoints
+        .into_iter()
+        .map(|mountpoint| {
+            mover_core::discovery::sizing::estimate_subvolume_size(&mountpoint)
+                .map(|bytes| (mountpoint, bytes))
+                .map_err(|e| e.to_string())
+        })
+        .collect()
+}
+
+#[derive(Serialize)]
+struct StepPreview {
+    phase: String,
+    description: String,
+    commands: Vec<String>,
+}
+
+#[tauri::command]
+fn preview_migration_steps(plan: MigrationPlan) -> Result<Vec<StepPreview>, String> {
+    let steps = mover_core::steps::build_steps(&plan).map_err(|e| e.to_string())?;
+    Ok(steps
+        .iter()
+        .map(|s| StepPreview {
+            phase: s.phase().to_string(),
+            description: s.description(),
+            commands: s.commands(),
+        })
+        .collect())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![greet])
+        .invoke_handler(tauri::generate_handler![
+            discover_system,
+            build_migration_plan,
+            validate_migration_plan,
+            preview_migration_steps,
+            estimate_subvolume_sizes,
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

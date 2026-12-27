@@ -4,40 +4,50 @@
     <meta charset="UTF-8" />
     <link rel="stylesheet" href="/src/styles.css" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Tauri App</title>
+    <title>Linux Install Migrator</title>
     <script type="module" src="/src/main.ts" defer></script>
   </head>
 
   <body>
-    <main class="container">
-      <h1>Welcome to Tauri</h1>
+    <main class="wizard">
+      <header>
+        <h1>Linux Install Migrator</h1>
+        <p class="subtitle">Move your Linux install from one disk to another.</p>
+      </header>
 
-      <div class="row">
-        <a href="https://vite.dev" target="_blank">
-          <img src="/src/assets/vite.svg" class="logo vite" alt="Vite logo" />
-        </a>
-        <a href="https://tauri.app" target="_blank">
-          <img
-            src="/src/assets/tauri.svg"
-            class="logo tauri"
-            alt="Tauri logo"
-          />
-        </a>
-        <a href="https://www.typescriptlang.org/docs" target="_blank">
-          <img
-            src="/src/assets/typescript.svg"
-            class="logo typescript"
-            alt="typescript logo"
-          />
-        </a>
-      </div>
-      <p>Click on the Tauri logo to learn more about the framework</p>
+      <nav class="steps-nav">
+        <button class="step-tab" data-step="destination">1. Destination</button>
+        <button class="step-tab" data-step="subvolumes">2. What to move</button>
+        <button class="step-tab" data-step="review">3. Review (dry run)</button>
+      </nav>
 
-      <form class="row" id="greet-form">
-        <input id="greet-input" placeholder="Enter a name..." />
-        <button type="submit">Greet</button>
-      </form>
-      <p id="greet-msg"></p>
+      <section id="step-destination" class="step-panel">
+        <h2>Select the destination disk</h2>
+        <p class="hint">This disk will be wiped. Disks backing your current <code>/</code> or <code>/boot</code> are never selectable.</p>
+        <div id="disk-list" class="card-list"></div>
+      </section>
+
+      <section id="step-subvolumes" class="step-panel" hidden>
+        <h2>Select what to migrate</h2>
+        <p class="hint">Only subvolumes from the same disk as your current install are shown. Anything left unchecked stays where it is.</p>
+        <div id="subvolume-list" class="card-list"></div>
+        <div id="fit-meter" class="fit-meter"></div>
+      </section>
+
+      <section id="step-review" class="step-panel" hidden>
+        <h2>Review plan (dry run)</h2>
+        <p class="hint">Nothing below has been executed. This is an exact preview of every command a real run would perform.</p>
+        <div id="validation-summary"></div>
+        <div id="step-log" class="step-log"></div>
+      </section>
+
+      <footer class="wizard-footer">
+        <span id="error-message" class="error"></span>
+        <div class="footer-buttons">
+          <button id="back-btn">Back</button>
+          <button id="next-btn">Next</button>
+        </div>
+      </footer>
     </main>
   </body>
 </html>

@@ -1,22 +1,334 @@
 import { invoke } from "@tauri-apps/api/core";
 
-let greetInputEl: HTMLInputElement | null;
-let greetMsgEl: HTMLElement | null;
+interface Partition {
+  name: string;
+  path: string;
+  size_bytes: number;
+  fstype: string | null;
+  label: string | null;
+  uuid: string | null;
+  partuuid: string | null;
+  mountpoints: string[];
+}
 
-async function greet() {
-  if (greetMsgEl && greetInputEl) {
-    // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-    greetMsgEl.textContent = await invoke("greet", {
-      name: greetInputEl.value,
+interface Disk {
+  name: string;
+  path: string;
+  size_bytes: number;
+  model: string | null;
+  transport: string | null;
+  partitions: Partition[];
+}
+
+interface BtrfsSubvolume {
+  subvol_path: string;
+  subvol_id: number;
+  mountpoint: string;
+  source_device: string;
+  filesystem_uuid: string;
+  mount_options: string[];
+  filesystem_size_bytes: number;
+  filesystem_used_bytes: number;
+  filesystem_avail_bytes: number;
+}
+
+interface DiscoveryReport {
+  disks: Disk[];
+  btrfs_subvolumes: BtrfsSubvolume[];
+}
+
+interface SelectedSubvolume {
+  subvol_path: string;
+  mountpoint: string;
+  mount_options: string[];
+  estimated_bytes: number;
+}
+
+interface MigrationPlan {
+  destination_disk_path: string;
+  esp_size_bytes: number;
+  selected_subvolumes: SelectedSubvolume[];
+}
+
+interface FitReport {
+  total_selected_bytes: number;
+  destination_capacity_bytes: number;
+  usable_capacity_bytes: number;
+  fits: boolean;
+}
+
+interface ProtectedDiskViolation {
+  disk_path: string;
+  reason: string;
+}
+
+interface ValidationReport {
+  fit: FitReport;
+  protected_disk_violation: ProtectedDiskViolation | null;
+}
+
+interface StepPreview {
+  phase: string;
+  description: string;
+  commands: string[];
+}
+
+const STEPS = ["destination", "subvolumes", "review"] as const;
+type StepName = (typeof STEPS)[number];
+
+// Pre-checked by default: the OS + apps subvolumes. @home (personal
+// files/games) and @tmp (ephemeral scratch space) are offered but not
+// pre-selected.
+const DEFAULT_SELECTED = new Set(["/@", "/@root", "/@srv", "/@cache", "/@log"]);
+
+let currentStep: StepName = "destination";
+let report: DiscoveryReport | null = null;
+let selectedDestination: string | null = null;
+let selectedSubvolumePaths = new Set<string>();
+let subvolumeSizes = new Map<string, number>();
+
+function formatBytes(bytes: number): string {
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let value = bytes;
+  let unitIndex = 0;
+  while (value >= 1024 && unitIndex < units.length - 1) {
+    value /= 1024;
+    unitIndex++;
+  }
+  return `${value.toFixed(unitIndex === 0 ? 0 : 1)} ${units[unitIndex]}`;
+}
+
+function setError(message: string) {
+  document.querySelector<HTMLSpanElement>("#error-message")!.textContent = message;
+}
+
+function isProtected(disk: Disk): string | null {
+  for (const partition of disk.partitions) {
+    if (partition.mountpoints.includes("/")) return "backs the live / filesystem";
+    if (partition.mountpoints.includes("/boot")) return "backs the live /boot filesystem";
+  }
+  return null;
+}
+
+function rootSubvolume(): BtrfsSubvolume | undefined {
+  return report?.btrfs_subvolumes.find((s) => s.mountpoint === "/");
+}
+
+/** Only subvolumes sharing a filesystem with the current `/` are migration candidates. */
+function candidateSubvolumes(): BtrfsSubvolume[] {
+  const root = rootSubvolume();
+  if (!report || !root) return [];
+  return report.btrfs_subvolumes.filter((s) => s.filesystem_uuid === root.filesystem_uuid);
+}
+
+async function loadDiscovery() {
+  report = await invoke<DiscoveryReport>("discover_system");
+}
+
+function renderDestinationStep() {
+  const list = document.querySelector<HTMLDivElement>("#disk-list")!;
+  list.innerHTML = "";
+  if (!report) return;
+
+  for (const disk of report.disks) {
+    if (disk.partitions.length === 0 && disk.transport === null) continue; // skip zram etc.
+    const blockedReason = isProtected(disk);
+    const card = document.createElement("label");
+    card.className = "card disk-card" + (blockedReason ? " disabled" : "");
+
+    const input = document.createElement("input");
+    input.type = "radio";
+    input.name = "destination";
+    input.value = disk.path;
+    input.disabled = blockedReason !== null;
+    input.checked = selectedDestination === disk.path;
+    input.addEventListener("change", () => {
+      selectedDestination = disk.path;
+      setError("");
     });
+
+    const label = document.createElement("div");
+    label.innerHTML = `
+      <strong>${disk.path}</strong> — ${disk.model ?? "unknown model"} (${disk.transport ?? "?"})<br>
+      <span class="muted">${formatBytes(disk.size_bytes)}</span>
+      ${blockedReason ? `<br><span class="error">Not selectable — ${blockedReason}</span>` : ""}
+    `;
+
+    card.append(input, label);
+    list.append(card);
   }
 }
 
-window.addEventListener("DOMContentLoaded", () => {
-  greetInputEl = document.querySelector("#greet-input");
-  greetMsgEl = document.querySelector("#greet-msg");
-  document.querySelector("#greet-form")?.addEventListener("submit", (e) => {
-    e.preventDefault();
-    greet();
-  });
+async function renderSubvolumeStep() {
+  const list = document.querySelector<HTMLDivElement>("#subvolume-list")!;
+  list.innerHTML = "<p class='muted'>Estimating sizes…</p>";
+
+  const candidates = candidateSubvolumes();
+  if (selectedSubvolumePaths.size === 0) {
+    for (const s of candidates) {
+      if (DEFAULT_SELECTED.has(s.subvol_path)) selectedSubvolumePaths.add(s.subvol_path);
+    }
+  }
+
+  if (subvolumeSizes.size === 0) {
+    const mountpoints = candidates.map((s) => s.mountpoint);
+    const sizes = await invoke<Record<string, number>>("estimate_subvolume_sizes", { mountpoints });
+    subvolumeSizes = new Map(Object.entries(sizes));
+  }
+
+  list.innerHTML = "";
+  for (const subvol of candidates) {
+    const card = document.createElement("label");
+    card.className = "card";
+
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.value = subvol.subvol_path;
+    input.checked = selectedSubvolumePaths.has(subvol.subvol_path);
+    input.disabled = subvol.subvol_path === "/@" && subvol.mountpoint === "/"; // root is mandatory
+    if (input.disabled) input.checked = true;
+    input.addEventListener("change", () => {
+      if (input.checked) selectedSubvolumePaths.add(subvol.subvol_path);
+      else selectedSubvolumePaths.delete(subvol.subvol_path);
+      renderFitMeter();
+    });
+
+    const size = subvolumeSizes.get(subvol.mountpoint) ?? 0;
+    const label = document.createElement("div");
+    label.innerHTML = `
+      <strong>${subvol.subvol_path}</strong> mounted at <code>${subvol.mountpoint}</code>
+      ${input.disabled ? "<span class='muted'> (required)</span>" : ""}<br>
+      <span class="muted">${formatBytes(size)}</span>
+    `;
+
+    card.append(input, label);
+    list.append(card);
+  }
+
+  renderFitMeter();
+}
+
+function renderFitMeter() {
+  const meter = document.querySelector<HTMLDivElement>("#fit-meter")!;
+  const disk = report?.disks.find((d) => d.path === selectedDestination);
+  if (!disk) {
+    meter.innerHTML = "";
+    return;
+  }
+
+  const candidates = candidateSubvolumes();
+  let totalBytes = 0;
+  for (const subvol of candidates) {
+    if (selectedSubvolumePaths.has(subvol.subvol_path)) {
+      totalBytes += subvolumeSizes.get(subvol.mountpoint) ?? 0;
+    }
+  }
+  const usableBytes = disk.size_bytes * 0.85;
+  const fits = totalBytes <= usableBytes;
+  const pct = Math.min(100, (totalBytes / usableBytes) * 100);
+
+  meter.innerHTML = `
+    <div class="meter-bar"><div class="meter-fill ${fits ? "ok" : "over"}" style="width:${pct}%"></div></div>
+    <p class="${fits ? "muted" : "error"}">
+      ${formatBytes(totalBytes)} selected / ${formatBytes(usableBytes)} usable on ${disk.path}
+      (${formatBytes(disk.size_bytes)} raw, 85% ceiling)
+    </p>
+  `;
+}
+
+async function renderReviewStep() {
+  const summary = document.querySelector<HTMLDivElement>("#validation-summary")!;
+  const log = document.querySelector<HTMLDivElement>("#step-log")!;
+  summary.innerHTML = "<p class='muted'>Building plan…</p>";
+  log.innerHTML = "";
+
+  try {
+    const plan = await invoke<MigrationPlan>("build_migration_plan", {
+      destination: selectedDestination,
+      subvolumes: Array.from(selectedSubvolumePaths),
+    });
+    const validation = await invoke<ValidationReport>("validate_migration_plan", { plan });
+    const steps = await invoke<StepPreview[]>("preview_migration_steps", { plan });
+
+    const safe = validation.fit.fits && validation.protected_disk_violation === null;
+    summary.innerHTML = `
+      <p class="${safe ? "ok-text" : "error"}">
+        ${formatBytes(validation.fit.total_selected_bytes)} / ${formatBytes(validation.fit.usable_capacity_bytes)} usable
+        — ${safe ? "safe to execute" : "NOT safe to execute"}
+      </p>
+      ${validation.protected_disk_violation ? `<p class="error">${validation.protected_disk_violation.reason}</p>` : ""}
+    `;
+
+    log.innerHTML = steps
+      .map(
+        (step, i) => `
+      <div class="log-entry">
+        <span class="log-index">${i + 1}/${steps.length}</span>
+        <span class="log-phase">${step.phase}</span>
+        <span class="log-message">${step.description}</span>
+        ${step.commands.map((c) => `<pre class="log-command">${escapeHtml(c)}</pre>`).join("")}
+      </div>`,
+      )
+      .join("");
+  } catch (e) {
+    summary.innerHTML = `<p class="error">${escapeHtml(String(e))}</p>`;
+  }
+}
+
+function escapeHtml(s: string): string {
+  const div = document.createElement("div");
+  div.textContent = s;
+  return div.innerHTML;
+}
+
+function showStep(step: StepName) {
+  currentStep = step;
+  setError("");
+  for (const name of STEPS) {
+    document.querySelector<HTMLElement>(`#step-${name}`)!.hidden = name !== step;
+    document.querySelector<HTMLButtonElement>(`.step-tab[data-step="${name}"]`)!.classList.toggle("active", name === step);
+  }
+  document.querySelector<HTMLButtonElement>("#back-btn")!.disabled = step === STEPS[0];
+  document.querySelector<HTMLButtonElement>("#next-btn")!.textContent = step === "review" ? "Execute (not yet available)" : "Next";
+  document.querySelector<HTMLButtonElement>("#next-btn")!.disabled = step === "review";
+}
+
+async function goNext() {
+  const index = STEPS.indexOf(currentStep);
+  if (currentStep === "destination") {
+    if (!selectedDestination) {
+      setError("Select a destination disk first.");
+      return;
+    }
+    showStep("subvolumes");
+    await renderSubvolumeStep();
+    return;
+  }
+  if (currentStep === "subvolumes") {
+    if (!selectedSubvolumePaths.size) {
+      setError("Select at least the root subvolume.");
+      return;
+    }
+    showStep("review");
+    await renderReviewStep();
+    return;
+  }
+  if (index < STEPS.length - 1) showStep(STEPS[index + 1]);
+}
+
+function goBack() {
+  const index = STEPS.indexOf(currentStep);
+  if (index > 0) showStep(STEPS[index - 1]);
+}
+
+window.addEventListener("DOMContentLoaded", async () => {
+  document.querySelector("#next-btn")!.addEventListener("click", goNext);
+  document.querySelector("#back-btn")!.addEventListener("click", goBack);
+
+  try {
+    await loadDiscovery();
+    renderDestinationStep();
+  } catch (e) {
+    setError(String(e));
+  }
 });
