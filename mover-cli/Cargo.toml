@@ -1,0 +1,12 @@
+[package]
+name = "mover-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Standalone CLI for the Linux install migration tool. Runs root-side, independent of the GUI."
+
+[dependencies]
+mover-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
