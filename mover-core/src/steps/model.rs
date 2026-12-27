@@ -17,13 +17,25 @@ pub enum Step {
     CreatePartitionTable {
         disk: String,
     },
-    /// `size_bytes: None` means "use the rest of the disk".
+    /// Boundaries are whole mebibytes, not raw bytes: `parted`'s byte-offset
+    /// `END` argument is inclusive, which makes chaining exact byte
+    /// boundaries between partitions off-by-one-sector-prone. Whole-MiB
+    /// boundaries are the standard, unambiguous convention (the same one the
+    /// Arch wiki's own partitioning examples use) — partition 2's
+    /// `start_mib` must equal partition 1's `end_mib`.
+    /// `end_mib: None` means "use the rest of the disk" (parted's `100%`).
     CreatePartition {
         disk: String,
         index: u32,
         label: String,
         fs_hint: String,
-        size_bytes: Option<u64>,
+        start_mib: u64,
+        end_mib: Option<u64>,
+    },
+    /// Tells the kernel to re-read the partition table so the new partition
+    /// device nodes actually appear before anything tries to use them.
+    SettlePartitionTable {
+        disk: String,
     },
     FormatVfat {
         partition: String,
@@ -55,13 +67,18 @@ pub enum Step {
     },
     InstallBootloader {
         chroot_path: String,
+        /// e.g. `/@` — used to build the `rootflags=subvol=...` kernel
+        /// cmdline entry.
+        root_subvol_path: String,
     },
 }
 
 impl Step {
     pub fn phase(&self) -> &'static str {
         match self {
-            Step::CreatePartitionTable { .. } | Step::CreatePartition { .. } => "partition",
+            Step::CreatePartitionTable { .. } | Step::CreatePartition { .. } | Step::SettlePartitionTable { .. } => {
+                "partition"
+            }
             Step::FormatVfat { .. } | Step::FormatBtrfs { .. } => "format",
             Step::Mount { .. } | Step::Unmount { .. } => "mount",
             Step::CreateSubvolume { .. } => "subvolume",
@@ -77,6 +94,9 @@ impl Step {
             Step::CreatePartition { disk, index, label, .. } => {
                 format!("Create partition {index} ({label}) on {disk}")
             }
+            Step::SettlePartitionTable { disk } => {
+                format!("Wait for the kernel to notice {disk}'s new partition table")
+            }
             Step::FormatVfat { partition, label } => format!("Format {partition} as vfat (label {label})"),
             Step::FormatBtrfs { partition, label } => format!("Format {partition} as btrfs (label {label})"),
             Step::Mount { device, mountpoint, .. } => format!("Mount {device} at {mountpoint}"),
@@ -86,7 +106,7 @@ impl Step {
                 format!("Copy data from {source_dir} to {dest_dir}")
             }
             Step::WriteFstab { fstab_path, .. } => format!("Write fstab at {fstab_path}"),
-            Step::InstallBootloader { chroot_path } => {
+            Step::InstallBootloader { chroot_path, .. } => {
                 format!("Install bootloader (chroot into {chroot_path})")
             }
         }
@@ -100,17 +120,21 @@ impl Step {
             Step::CreatePartitionTable { disk } => vec![format!("parted -s {disk} mklabel gpt")],
             Step::CreatePartition {
                 disk,
-                index,
                 label,
                 fs_hint,
-                size_bytes,
+                start_mib,
+                end_mib,
+                ..
             } => {
-                let end = match size_bytes {
-                    Some(bytes) => format!("{}B", bytes + part_start_offset_bytes(*index)),
+                let start = format!("{start_mib}MiB");
+                let end = match end_mib {
+                    Some(mib) => format!("{mib}MiB"),
                     None => "100%".to_string(),
                 };
-                let start = format!("{}B", part_start_offset_bytes(*index));
                 vec![format!("parted -s {disk} mkpart {label} {fs_hint} {start} {end}")]
+            }
+            Step::SettlePartitionTable { disk } => {
+                vec![format!("partprobe {disk}"), "udevadm settle".to_string()]
             }
             Step::FormatVfat { partition, label } => {
                 vec![format!("mkfs.vfat -F32 -n {label} {partition}")]
@@ -149,21 +173,18 @@ impl Step {
                     )
                 })
                 .collect(),
-            Step::InstallBootloader { chroot_path } => vec![
-                format!("# write new root UUID/subvol into {chroot_path}/etc/kernel/cmdline"),
+            Step::InstallBootloader {
+                chroot_path,
+                root_subvol_path,
+            } => vec![
+                format!(
+                    "echo 'root=UUID=<new-fs-uuid> rootflags=subvol={root_subvol_path} rw' > {chroot_path}/etc/kernel/cmdline"
+                ),
                 format!("arch-chroot {chroot_path} mkinitcpio -P"),
                 format!("arch-chroot {chroot_path} limine-install"),
             ],
         }
     }
-}
-
-/// 1MiB-aligned start offset for partition `index`, matching the
-/// `parted ... 1MiB <end>` convention used for the first partition; this is
-/// a placeholder spacing scheme refined once real execution (M5) needs to
-/// read back actual free-space offsets from the disk instead of assuming them.
-fn part_start_offset_bytes(index: u32) -> u64 {
-    1024 * 1024 * index as u64
 }
 
 #[cfg(test)]
@@ -243,9 +264,20 @@ mod tests {
     fn install_bootloader_renders_chroot_sequence() {
         let step = Step::InstallBootloader {
             chroot_path: "/mnt/linux-mover/@".to_string(),
+            root_subvol_path: "/@".to_string(),
         };
         let commands = step.commands();
         assert!(commands.iter().any(|c| c.contains("mkinitcpio -P")));
         assert!(commands.iter().any(|c| c.contains("limine-install")));
+        assert!(commands.iter().any(|c| c.contains("rootflags=subvol=/@")));
+    }
+
+    #[test]
+    fn settle_partition_table_renders_partprobe_and_udevadm() {
+        let step = Step::SettlePartitionTable {
+            disk: "/dev/nvme0n1".to_string(),
+        };
+        assert_eq!(step.phase(), "partition");
+        assert_eq!(step.commands(), vec!["partprobe /dev/nvme0n1", "udevadm settle"]);
     }
 }

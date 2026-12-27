@@ -7,6 +7,14 @@ use crate::steps::model::{FstabEntryPreview, Step};
 const SCRATCH_ROOT: &str = "/mnt/linux-mover";
 const ROOT_SUBVOL_PATH: &str = "/@";
 const NEW_FS_UUID_PLACEHOLDER: &str = "<new-fs-uuid>";
+const MIB: u64 = 1024 * 1024;
+/// First partition starts 1MiB in, matching the convention most
+/// partitioning tools (and their defaults) use for alignment.
+const FIRST_PARTITION_START_MIB: u64 = 1;
+
+fn bytes_to_mib_ceil(bytes: u64) -> u64 {
+    bytes.div_ceil(MIB)
+}
 
 fn scratch_top_level() -> String {
     format!("{SCRATCH_ROOT}/new")
@@ -32,6 +40,16 @@ pub fn build_steps(plan: &MigrationPlan) -> Result<Vec<Step>> {
     let root_partition = partition_device_path(disk, 2);
     let root_scratch_mount = scratch_subvol_mount(ROOT_SUBVOL_PATH);
 
+    // Partition 2 must start exactly where partition 1 ends — sequential by
+    // construction, not independently derivable from either step alone.
+    // Whole-MiB boundaries (not raw bytes) avoid an off-by-one-sector trap:
+    // `parted`'s byte-offset END argument is inclusive, so chaining exact
+    // byte boundaries between partitions makes the next partition's start
+    // land mid-sector; whole MiB values are the convention that sidesteps it.
+    let esp_start_mib = FIRST_PARTITION_START_MIB;
+    let esp_end_mib = esp_start_mib + bytes_to_mib_ceil(plan.esp_size_bytes);
+    let root_start_mib = esp_end_mib;
+
     let mut steps = vec![
         Step::CreatePartitionTable { disk: disk.clone() },
         Step::CreatePartition {
@@ -39,15 +57,18 @@ pub fn build_steps(plan: &MigrationPlan) -> Result<Vec<Step>> {
             index: 1,
             label: "MOVERESP".to_string(),
             fs_hint: "fat32".to_string(),
-            size_bytes: Some(plan.esp_size_bytes),
+            start_mib: esp_start_mib,
+            end_mib: Some(esp_end_mib),
         },
         Step::CreatePartition {
             disk: disk.clone(),
             index: 2,
             label: "moverroot".to_string(),
             fs_hint: "btrfs".to_string(),
-            size_bytes: None,
+            start_mib: root_start_mib,
+            end_mib: None,
         },
+        Step::SettlePartitionTable { disk: disk.clone() },
         Step::FormatVfat {
             partition: esp_partition.clone(),
             label: "MOVERESP".to_string(),
@@ -123,6 +144,7 @@ pub fn build_steps(plan: &MigrationPlan) -> Result<Vec<Step>> {
     });
     steps.push(Step::InstallBootloader {
         chroot_path: root_scratch_mount.clone(),
+        root_subvol_path: ROOT_SUBVOL_PATH.to_string(),
     });
     steps.push(Step::Unmount {
         mountpoint: esp_mountpoint,
@@ -169,7 +191,7 @@ mod tests {
         assert_eq!(
             phases,
             vec![
-                "partition", "partition", "partition", "format", "format", "mount", // top-level mount
+                "partition", "partition", "partition", "partition", "format", "format", "mount", // top-level mount
                 "subvolume", "mount", // unmount top-level
                 "mount", "copy", "mount", // mount @, copy, unmount @
                 "mount", // remount root for fstab/bootloader
@@ -185,6 +207,30 @@ mod tests {
         let has_p1 = steps.iter().any(|s| matches!(s, Step::FormatVfat { partition, .. } if partition == "/dev/nvme0n1p1"));
         let has_p2 = steps.iter().any(|s| matches!(s, Step::FormatBtrfs { partition, .. } if partition == "/dev/nvme0n1p2"));
         assert!(has_p1 && has_p2);
+    }
+
+    #[test]
+    fn root_partition_starts_exactly_where_the_esp_partition_ends() {
+        let plan = plan_with(vec!["/@"]);
+        let steps = build_steps(&plan).unwrap();
+        let partitions: Vec<(u64, Option<u64>)> = steps
+            .iter()
+            .filter_map(|s| match s {
+                Step::CreatePartition { start_mib, end_mib, .. } => Some((*start_mib, *end_mib)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(partitions.len(), 2);
+        let (esp_start, esp_end) = partitions[0];
+        let (root_start, root_end) = partitions[1];
+        assert_eq!(esp_start, 1); // 1MiB alignment
+        assert_eq!(esp_end, Some(esp_start + bytes_to_mib_ceil(plan.esp_size_bytes)));
+        // The exact bug a loopback integration test caught: root previously
+        // started at a fixed byte offset derived independently of where the
+        // ESP partition actually ended, which parted rejected outright with
+        // an off-by-one-sector error (parted's END argument is inclusive).
+        assert_eq!(root_start, esp_end.unwrap());
+        assert_eq!(root_end, None); // "rest of the disk"
     }
 
     #[test]

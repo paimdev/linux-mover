@@ -42,10 +42,15 @@ enum Command {
         #[arg(long)]
         plan: PathBuf,
         /// Log every step's exact command/content instead of running it.
-        /// Real execution isn't implemented yet (see M5) — this flag is
-        /// currently required.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "yes")]
         dry_run: bool,
+        /// Actually run the migration for real. Requires --confirm-device.
+        #[arg(long, requires = "confirm_device")]
+        yes: bool,
+        /// Must exactly match the plan's destination disk path, e.g.
+        /// /dev/nvme0n1 — a deliberate typed confirmation, not just a flag.
+        #[arg(long)]
+        confirm_device: Option<String>,
         /// Where to write the persistent NDJSON log (also printed to stdout)
         #[arg(long)]
         log: Option<PathBuf>,
@@ -86,17 +91,31 @@ fn main() -> Result<()> {
                 anyhow::bail!("plan failed validation");
             }
         }
-        Command::Execute { plan, dry_run, log } => {
-            if !dry_run {
-                anyhow::bail!(
-                    "real execution isn't implemented yet (see M5 in the project plan) — pass --dry-run"
-                );
+        Command::Execute {
+            plan,
+            dry_run,
+            yes,
+            confirm_device,
+            log,
+        } => {
+            if !dry_run && !yes {
+                anyhow::bail!("pass either --dry-run (preview only) or --yes (run for real)");
             }
 
             let plan_json = fs::read_to_string(&plan)
                 .with_context(|| format!("failed to read plan from {}", plan.display()))?;
             let plan: MigrationPlan =
                 serde_json::from_str(&plan_json).context("failed to parse plan JSON")?;
+
+            if yes {
+                let confirm_device = confirm_device.expect("clap enforces --confirm-device with --yes");
+                if confirm_device != plan.destination_disk_path {
+                    anyhow::bail!(
+                        "--confirm-device {confirm_device:?} does not match the plan's destination disk {:?} — refusing to execute",
+                        plan.destination_disk_path
+                    );
+                }
+            }
 
             let report = mover_core::discovery::discover()?;
             let validation = validate_plan(&report, &plan, DEFAULT_CAPACITY_HEADROOM_RATIO)
@@ -117,7 +136,11 @@ fn main() -> Result<()> {
             let mut logger = mover_core::logging::Logger::to_stdout_and_file(&log_path)?;
 
             let steps = mover_core::steps::build_steps(&plan)?;
-            mover_core::steps::dry_run::dry_run(&steps, &mut logger)?;
+            if dry_run {
+                mover_core::steps::dry_run::dry_run(&steps, &mut logger)?;
+            } else {
+                mover_core::steps::real_run::real_run(&steps, &mut logger)?;
+            }
         }
     }
     Ok(())
