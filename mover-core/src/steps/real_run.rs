@@ -147,7 +147,10 @@ fn execute_one(step: &Step, state: &mut ExecutionState) -> Result<()> {
         Step::CopySubvolumeData { source_dir, dest_dir } => {
             let src = format!("{}/", source_dir.trim_end_matches('/'));
             let dst = format!("{}/", dest_dir.trim_end_matches('/'));
-            run("rsync", &["-aHAXS", "--numeric-ids", &src, &dst])
+            // -x (one-file-system): see the matching comment in
+            // steps/model.rs — without it this recurses into every nested
+            // subvolume reachable under the source path.
+            run("rsync", &["-aHAXSx", "--numeric-ids", &src, &dst])
         }
         Step::WriteFstab { fstab_path, entries } => {
             let uuid = state

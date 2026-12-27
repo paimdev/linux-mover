@@ -155,8 +155,15 @@ impl Step {
                 vec![format!("btrfs subvolume create {mountpoint}{subvol_path}")]
             }
             Step::CopySubvolumeData { source_dir, dest_dir } => {
+                // -x (one-file-system) is load-bearing, not optional: copying
+                // from "/" without it recurses into every nested btrfs
+                // subvolume reachable underneath (snapper's .snapshots, the
+                // scratch mount this very copy writes to, /home, etc.),
+                // producing a bloated/incorrect copy instead of just @'s
+                // own content. Confirmed by a real migration run that wrote
+                // 150GB+ of old .snapshots data before this flag was added.
                 vec![format!(
-                    "rsync -aHAXS --numeric-ids {}/ {}/",
+                    "rsync -aHAXSx --numeric-ids {}/ {}/",
                     source_dir.trim_end_matches('/'),
                     dest_dir.trim_end_matches('/')
                 )]
@@ -231,8 +238,22 @@ mod tests {
         };
         assert_eq!(
             step.commands(),
-            vec!["rsync -aHAXS --numeric-ids / /mnt/linux-mover/@/"]
+            vec!["rsync -aHAXSx --numeric-ids / /mnt/linux-mover/@/"]
         );
+    }
+
+    #[test]
+    fn copy_command_always_includes_one_file_system_flag() {
+        // Regression test for a real migration run that copied 150GB+ of
+        // unwanted data (snapper's .snapshots subvolumes) because this flag
+        // was missing: without it, copying from "/" crosses into every
+        // nested btrfs subvolume reachable underneath instead of stopping
+        // at the one being copied.
+        let step = Step::CopySubvolumeData {
+            source_dir: "/".to_string(),
+            dest_dir: "/mnt/linux-mover/@".to_string(),
+        };
+        assert!(step.commands()[0].contains("-aHAXSx"));
     }
 
     #[test]
