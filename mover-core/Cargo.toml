@@ -9,3 +9,4 @@ description = "Domain logic for migrating a Linux install between disks: discove
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
+chrono.workspace = true

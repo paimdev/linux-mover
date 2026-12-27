@@ -19,6 +19,9 @@ pub struct SelectedSubvolume {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MigrationPlan {
     pub destination_disk_path: String,
+    /// Size of the new EFI System Partition to create on the destination,
+    /// carried forward from the source's current `/boot` partition size.
+    pub esp_size_bytes: u64,
     pub selected_subvolumes: Vec<SelectedSubvolume>,
 }
 

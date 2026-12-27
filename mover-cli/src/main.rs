@@ -35,6 +35,21 @@ enum Command {
         #[arg(long)]
         plan: PathBuf,
     },
+    /// Run (or preview) the step sequence for a plan. The plan is always
+    /// re-validated against live discovery first; an unsafe plan is refused.
+    Execute {
+        /// Path to a plan JSON file produced by `plan`
+        #[arg(long)]
+        plan: PathBuf,
+        /// Log every step's exact command/content instead of running it.
+        /// Real execution isn't implemented yet (see M5) — this flag is
+        /// currently required.
+        #[arg(long)]
+        dry_run: bool,
+        /// Where to write the persistent NDJSON log (also printed to stdout)
+        #[arg(long)]
+        log: Option<PathBuf>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -70,6 +85,39 @@ fn main() -> Result<()> {
             if !validation.is_safe_to_execute() {
                 anyhow::bail!("plan failed validation");
             }
+        }
+        Command::Execute { plan, dry_run, log } => {
+            if !dry_run {
+                anyhow::bail!(
+                    "real execution isn't implemented yet (see M5 in the project plan) — pass --dry-run"
+                );
+            }
+
+            let plan_json = fs::read_to_string(&plan)
+                .with_context(|| format!("failed to read plan from {}", plan.display()))?;
+            let plan: MigrationPlan =
+                serde_json::from_str(&plan_json).context("failed to parse plan JSON")?;
+
+            let report = mover_core::discovery::discover()?;
+            let validation = validate_plan(&report, &plan, DEFAULT_CAPACITY_HEADROOM_RATIO)
+                .context("destination disk from the plan was not found on this system")?;
+            if !validation.is_safe_to_execute() {
+                anyhow::bail!(
+                    "refusing to execute: plan failed validation ({})",
+                    serde_json::to_string(&validation)?
+                );
+            }
+
+            let log_path = log.unwrap_or_else(|| {
+                PathBuf::from(format!(
+                    "mover-migration-{}.log",
+                    chrono::Utc::now().format("%Y%m%d-%H%M%S")
+                ))
+            });
+            let mut logger = mover_core::logging::Logger::to_stdout_and_file(&log_path)?;
+
+            let steps = mover_core::steps::build_steps(&plan)?;
+            mover_core::steps::dry_run::dry_run(&steps, &mut logger)?;
         }
     }
     Ok(())

@@ -3,5 +3,7 @@
 //! No UI concerns live here — both `mover-cli` and `mover-gui` depend on this crate.
 
 pub mod discovery;
+pub mod logging;
 pub mod model;
 pub mod plan;
+pub mod steps;

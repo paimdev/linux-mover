@@ -134,6 +134,7 @@ mod tests {
     fn fits_within_headroom_ceiling() {
         let plan = MigrationPlan {
             destination_disk_path: "/dev/nvme0n1".to_string(),
+            esp_size_bytes: 4_000_000_000,
             selected_subvolumes: vec![selected(400)],
         };
         let report = check_fit(&plan, 1000, 0.85);
@@ -145,6 +146,7 @@ mod tests {
     fn rejects_selection_over_the_headroom_ceiling_even_if_under_raw_capacity() {
         let plan = MigrationPlan {
             destination_disk_path: "/dev/nvme0n1".to_string(),
+            esp_size_bytes: 4_000_000_000,
             selected_subvolumes: vec![selected(900)], // under 1000 raw, over 850 ceiling
         };
         let report = check_fit(&plan, 1000, 0.85);
@@ -190,6 +192,7 @@ mod tests {
         };
         let plan = MigrationPlan {
             destination_disk_path: "/dev/nvme0n1".to_string(),
+            esp_size_bytes: 4_000_000_000,
             selected_subvolumes: vec![selected(400)],
         };
         let validation = validate_plan(&report, &plan, 0.85).unwrap();
@@ -204,6 +207,7 @@ mod tests {
         };
         let plan = MigrationPlan {
             destination_disk_path: "/dev/nvme0n1".to_string(),
+            esp_size_bytes: 4_000_000_000,
             selected_subvolumes: vec![selected(400)],
         };
         assert!(validate_plan(&report, &plan, 0.85).is_none());
