@@ -38,6 +38,24 @@
         <h2>Review plan (dry run)</h2>
         <p class="hint">Nothing below has been executed. This is an exact preview of every command a real run would perform.</p>
         <div id="validation-summary"></div>
+
+        <div id="execute-panel" class="execute-panel" hidden>
+          <button id="execute-btn" class="danger-btn">Execute migration</button>
+        </div>
+
+        <div id="confirm-panel" class="confirm-panel" hidden>
+          <p class="error"><strong>This will permanently erase everything currently on the destination disk.</strong></p>
+          <p id="confirm-disk-info" class="hint"></p>
+          <label for="confirm-input">Type the destination disk path to confirm:</label>
+          <input id="confirm-input" type="text" autocomplete="off" spellcheck="false" />
+          <div class="confirm-buttons">
+            <button id="confirm-cancel-btn">Cancel</button>
+            <button id="confirm-run-btn" class="danger-btn" disabled>Run migration</button>
+          </div>
+        </div>
+
+        <div id="execution-result"></div>
+
         <div id="step-log" class="step-log"></div>
       </section>
 

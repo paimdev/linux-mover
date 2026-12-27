@@ -2051,6 +2051,7 @@ dependencies = [
 name = "mover-gui"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "mover-core",
  "serde",
  "serde_json",

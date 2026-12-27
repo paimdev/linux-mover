@@ -4,6 +4,9 @@ use mover_core::model::DiscoveryReport;
 use mover_core::plan::{MigrationPlan, ValidationReport, DEFAULT_CAPACITY_HEADROOM_RATIO};
 use serde::Serialize;
 
+mod execute;
+use execute::execute_migration_plan;
+
 /// Read-only: lists disks/partitions/mounted btrfs subvolumes. No privilege
 /// escalation needed or used anywhere in this module — every command here
 /// is discovery/planning/preview only. Real destructive execution (M5/M6)
@@ -70,6 +73,7 @@ pub fn run() {
             validate_migration_plan,
             preview_migration_steps,
             estimate_subvolume_sizes,
+            execute_migration_plan,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
 interface Partition {
   name: string;
@@ -73,6 +74,22 @@ interface StepPreview {
   commands: string[];
 }
 
+interface LogEvent {
+  timestamp: string;
+  level: "info" | "warn" | "error";
+  phase: string;
+  step_index: number;
+  step_total: number;
+  percent: number;
+  message: string;
+  commands: string[];
+  dry_run: boolean;
+}
+
+interface ExecutionOutcome {
+  log_path: string;
+}
+
 const STEPS = ["destination", "subvolumes", "review"] as const;
 type StepName = (typeof STEPS)[number];
 
@@ -86,6 +103,9 @@ let report: DiscoveryReport | null = null;
 let selectedDestination: string | null = null;
 let selectedSubvolumePaths = new Set<string>();
 let subvolumeSizes = new Map<string, number>();
+let currentPlan: MigrationPlan | null = null;
+let currentPlanSafe = false;
+let executing = false;
 
 function formatBytes(bytes: number): string {
   const units = ["B", "KB", "MB", "GB", "TB"];
@@ -236,11 +256,25 @@ function renderFitMeter() {
   `;
 }
 
+function renderLogEntry(index: number, total: number, phase: string, message: string, commands: string[], failed: boolean): string {
+  return `
+    <div class="log-entry${failed ? " log-failed" : ""}">
+      <span class="log-index">${index}/${total}</span>
+      <span class="log-phase">${escapeHtml(phase)}</span>
+      <span class="log-message">${escapeHtml(message)}</span>
+      ${commands.map((c) => `<pre class="log-command">${escapeHtml(c)}</pre>`).join("")}
+    </div>`;
+}
+
 async function renderReviewStep() {
   const summary = document.querySelector<HTMLDivElement>("#validation-summary")!;
   const log = document.querySelector<HTMLDivElement>("#step-log")!;
+  const executePanel = document.querySelector<HTMLDivElement>("#execute-panel")!;
   summary.innerHTML = "<p class='muted'>Building plan…</p>";
   log.innerHTML = "";
+  executePanel.hidden = true;
+  currentPlan = null;
+  currentPlanSafe = false;
 
   try {
     const plan = await invoke<MigrationPlan>("build_migration_plan", {
@@ -250,7 +284,9 @@ async function renderReviewStep() {
     const validation = await invoke<ValidationReport>("validate_migration_plan", { plan });
     const steps = await invoke<StepPreview[]>("preview_migration_steps", { plan });
 
+    currentPlan = plan;
     const safe = validation.fit.fits && validation.protected_disk_violation === null;
+    currentPlanSafe = safe;
     summary.innerHTML = `
       <p class="${safe ? "ok-text" : "error"}">
         ${formatBytes(validation.fit.total_selected_bytes)} / ${formatBytes(validation.fit.usable_capacity_bytes)} usable
@@ -259,17 +295,9 @@ async function renderReviewStep() {
       ${validation.protected_disk_violation ? `<p class="error">${validation.protected_disk_violation.reason}</p>` : ""}
     `;
 
-    log.innerHTML = steps
-      .map(
-        (step, i) => `
-      <div class="log-entry">
-        <span class="log-index">${i + 1}/${steps.length}</span>
-        <span class="log-phase">${step.phase}</span>
-        <span class="log-message">${step.description}</span>
-        ${step.commands.map((c) => `<pre class="log-command">${escapeHtml(c)}</pre>`).join("")}
-      </div>`,
-      )
-      .join("");
+    log.innerHTML = steps.map((step, i) => renderLogEntry(i + 1, steps.length, step.phase, step.description, step.commands, false)).join("");
+
+    executePanel.hidden = !safe;
   } catch (e) {
     summary.innerHTML = `<p class="error">${escapeHtml(String(e))}</p>`;
   }
@@ -281,6 +309,71 @@ function escapeHtml(s: string): string {
   return div.innerHTML;
 }
 
+function openConfirmPanel() {
+  if (!currentPlan || !currentPlanSafe) return;
+  const disk = report?.disks.find((d) => d.path === currentPlan!.destination_disk_path);
+  document.querySelector<HTMLDivElement>("#confirm-disk-info")!.textContent = disk
+    ? `${disk.path} — ${disk.model ?? "unknown model"} (${formatBytes(disk.size_bytes)})`
+    : currentPlan.destination_disk_path;
+  const input = document.querySelector<HTMLInputElement>("#confirm-input")!;
+  input.value = "";
+  document.querySelector<HTMLButtonElement>("#confirm-run-btn")!.disabled = true;
+  document.querySelector<HTMLDivElement>("#confirm-panel")!.hidden = false;
+  document.querySelector<HTMLDivElement>("#execute-panel")!.hidden = true;
+}
+
+function closeConfirmPanel() {
+  document.querySelector<HTMLDivElement>("#confirm-panel")!.hidden = true;
+  document.querySelector<HTMLDivElement>("#execute-panel")!.hidden = !currentPlanSafe;
+}
+
+async function runMigration() {
+  if (!currentPlan) return;
+  const confirmDevice = document.querySelector<HTMLInputElement>("#confirm-input")!.value;
+  if (confirmDevice !== currentPlan.destination_disk_path) return;
+
+  executing = true;
+  closeConfirmPanel();
+  document.querySelector<HTMLDivElement>("#execute-panel")!.hidden = true;
+  document.querySelector<HTMLButtonElement>("#back-btn")!.disabled = true;
+  document.querySelector<HTMLDivElement>("#execution-result")!.innerHTML = "<p class='muted'>Running migration — do not close this window…</p>";
+
+  const log = document.querySelector<HTMLDivElement>("#step-log")!;
+  log.innerHTML = "";
+  let seen = 0;
+
+  const unlistenLog = await listen<LogEvent>("migration-log", (event) => {
+    seen++;
+    const e = event.payload;
+    const failed = e.level === "error" || e.message.startsWith("FAILED");
+    log.insertAdjacentHTML("beforeend", renderLogEntry(e.step_index, e.step_total, e.phase, e.message, e.commands, failed));
+    log.scrollTop = log.scrollHeight;
+  });
+
+  try {
+    const outcome = await invoke<ExecutionOutcome>("execute_migration_plan", {
+      plan: currentPlan,
+      confirmDevice,
+    });
+    document.querySelector<HTMLDivElement>("#execution-result")!.innerHTML = `
+      <div class="success-banner">
+        Migration completed. Full log saved at <code>${escapeHtml(outcome.log_path)}</code>.
+        Reboot and select the new disk in your firmware's boot menu to verify it before making any further changes.
+      </div>`;
+  } catch (e) {
+    document.querySelector<HTMLDivElement>("#execution-result")!.innerHTML = `
+      <div class="failure-banner">Migration failed: ${escapeHtml(String(e))}</div>`;
+  } finally {
+    unlistenLog();
+    executing = false;
+    document.querySelector<HTMLButtonElement>("#back-btn")!.disabled = false;
+    if (seen === 0) {
+      // Nothing streamed back at all — surface that rather than leaving a blank log.
+      log.innerHTML = "<p class='muted'>No log output was received.</p>";
+    }
+  }
+}
+
 function showStep(step: StepName) {
   currentStep = step;
   setError("");
@@ -288,9 +381,9 @@ function showStep(step: StepName) {
     document.querySelector<HTMLElement>(`#step-${name}`)!.hidden = name !== step;
     document.querySelector<HTMLButtonElement>(`.step-tab[data-step="${name}"]`)!.classList.toggle("active", name === step);
   }
-  document.querySelector<HTMLButtonElement>("#back-btn")!.disabled = step === STEPS[0];
-  document.querySelector<HTMLButtonElement>("#next-btn")!.textContent = step === "review" ? "Execute (not yet available)" : "Next";
-  document.querySelector<HTMLButtonElement>("#next-btn")!.disabled = step === "review";
+  document.querySelector<HTMLButtonElement>("#back-btn")!.disabled = step === STEPS[0] || executing;
+  document.querySelector<HTMLButtonElement>("#next-btn")!.hidden = step === "review";
+  document.querySelector<HTMLButtonElement>("#next-btn")!.disabled = false;
 }
 
 async function goNext() {
@@ -324,6 +417,13 @@ function goBack() {
 window.addEventListener("DOMContentLoaded", async () => {
   document.querySelector("#next-btn")!.addEventListener("click", goNext);
   document.querySelector("#back-btn")!.addEventListener("click", goBack);
+  document.querySelector("#execute-btn")!.addEventListener("click", openConfirmPanel);
+  document.querySelector("#confirm-cancel-btn")!.addEventListener("click", closeConfirmPanel);
+  document.querySelector("#confirm-run-btn")!.addEventListener("click", runMigration);
+  document.querySelector<HTMLInputElement>("#confirm-input")!.addEventListener("input", (e) => {
+    const value = (e.target as HTMLInputElement).value;
+    document.querySelector<HTMLButtonElement>("#confirm-run-btn")!.disabled = value !== currentPlan?.destination_disk_path;
+  });
 
   try {
     await loadDiscovery();
