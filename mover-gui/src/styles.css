@@ -1,0 +1,364 @@
+:root {
+  font-family: Inter, Avenir, Helvetica, Arial, sans-serif;
+  font-size: 15px;
+  line-height: 1.5;
+  color: #1a1a1a;
+  background-color: #f6f6f6;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+}
+
+.wizard {
+  max-width: 760px;
+  margin: 0 auto;
+  padding: 2rem 1.5rem 6rem;
+}
+
+header h1 {
+  margin-bottom: 0.2rem;
+}
+
+.subtitle {
+  color: #666;
+  margin-top: 0;
+}
+
+.steps-nav {
+  display: flex;
+  gap: 0.5rem;
+  margin: 1.5rem 0;
+}
+
+.step-tab {
+  flex: 1;
+  padding: 0.6rem;
+  border: 1px solid #ccc;
+  background: white;
+  border-radius: 6px;
+  cursor: default;
+  color: #888;
+  font-size: 0.85rem;
+}
+
+.step-tab.active {
+  border-color: #396cd8;
+  color: #396cd8;
+  font-weight: 600;
+}
+
+.step-panel h2 {
+  margin-bottom: 0.3rem;
+}
+
+.hint {
+  color: #666;
+  font-size: 0.9rem;
+  margin-top: 0;
+}
+
+.card-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  margin: 1rem 0;
+}
+
+.card {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.75rem;
+  padding: 0.75rem 1rem;
+  background: white;
+  border: 1px solid #ddd;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.card.disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.card input {
+  margin-top: 0.3rem;
+}
+
+.muted {
+  color: #777;
+  font-size: 0.85rem;
+}
+
+.error {
+  color: #c0392b;
+  font-size: 0.85rem;
+}
+
+.ok-text {
+  color: #1e8449;
+  font-weight: 600;
+}
+
+.fit-meter {
+  margin-top: 1rem;
+}
+
+.meter-bar {
+  height: 10px;
+  background: #e5e5e5;
+  border-radius: 5px;
+  overflow: hidden;
+}
+
+.meter-fill {
+  height: 100%;
+  transition: width 0.2s ease;
+}
+
+.meter-fill.ok {
+  background: #2ecc71;
+}
+
+.meter-fill.over {
+  background: #e74c3c;
+}
+
+.step-log {
+  max-height: 480px;
+  overflow-y: auto;
+  border: 1px solid #ddd;
+  border-radius: 8px;
+  background: #fff;
+}
+
+.log-entry {
+  padding: 0.6rem 0.9rem;
+  border-bottom: 1px solid #eee;
+}
+
+.log-entry:last-child {
+  border-bottom: none;
+}
+
+.log-index {
+  font-size: 0.75rem;
+  color: #999;
+  margin-right: 0.5rem;
+}
+
+.log-phase {
+  display: inline-block;
+  font-size: 0.7rem;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  background: #eef2fb;
+  color: #396cd8;
+  padding: 0.1rem 0.4rem;
+  border-radius: 4px;
+  margin-right: 0.5rem;
+}
+
+body.busy {
+  cursor: wait;
+}
+
+body.busy .wizard-footer button:not(:disabled) {
+  cursor: wait;
+}
+
+.measuring {
+  display: inline-block;
+  color: #999;
+  font-style: italic;
+}
+
+.measuring::after {
+  content: "";
+  display: inline-block;
+  width: 0.6em;
+  text-align: left;
+  animation: ellipsis 1.2s steps(4, end) infinite;
+}
+
+@keyframes ellipsis {
+  0% {
+    content: "";
+  }
+  25% {
+    content: ".";
+  }
+  50% {
+    content: "..";
+  }
+  75% {
+    content: "...";
+  }
+}
+
+.log-entry.log-failed {
+  background: #fdecea;
+}
+
+.log-entry.log-failed .log-message {
+  color: #c0392b;
+  font-weight: 600;
+}
+
+.execute-panel {
+  margin: 1rem 0;
+}
+
+.confirm-panel {
+  margin: 1rem 0;
+  padding: 1rem;
+  border: 1px solid #e74c3c;
+  border-radius: 8px;
+  background: #fdecea;
+}
+
+.confirm-panel label {
+  display: block;
+  margin-top: 0.5rem;
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+
+.confirm-panel input {
+  width: 100%;
+  margin-top: 0.4rem;
+  padding: 0.5rem;
+  border: 1px solid #ccc;
+  border-radius: 6px;
+  font-size: 0.95rem;
+}
+
+.confirm-buttons {
+  margin-top: 0.8rem;
+  display: flex;
+  gap: 0.5rem;
+  justify-content: flex-end;
+}
+
+.danger-btn {
+  background: #e74c3c;
+  color: white;
+  border-color: #e74c3c;
+}
+
+.danger-btn:disabled {
+  background: #ccc;
+  border-color: #ccc;
+  color: #666;
+}
+
+#execution-result {
+  margin: 1rem 0;
+}
+
+.success-banner {
+  padding: 0.75rem 1rem;
+  background: #eafaf1;
+  border: 1px solid #2ecc71;
+  border-radius: 8px;
+  color: #1e8449;
+}
+
+.failure-banner {
+  padding: 0.75rem 1rem;
+  background: #fdecea;
+  border: 1px solid #e74c3c;
+  border-radius: 8px;
+  color: #c0392b;
+}
+
+.log-command {
+  margin: 0.3rem 0 0;
+  padding: 0.4rem 0.6rem;
+  background: #1a1a1a;
+  color: #e5e5e5;
+  border-radius: 6px;
+  font-size: 0.8rem;
+  overflow-x: auto;
+}
+
+.wizard-footer {
+  position: fixed;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  background: white;
+  border-top: 1px solid #ddd;
+  padding: 0.75rem 1.5rem;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.footer-buttons {
+  display: flex;
+  gap: 0.5rem;
+}
+
+button {
+  padding: 0.55rem 1.1rem;
+  border-radius: 6px;
+  border: 1px solid #ccc;
+  background: white;
+  cursor: pointer;
+  font-size: 0.9rem;
+}
+
+button:hover:not(:disabled) {
+  border-color: #396cd8;
+  color: #396cd8;
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+#next-btn {
+  background: #396cd8;
+  color: white;
+  border-color: #396cd8;
+}
+
+#next-btn:disabled {
+  background: #ccc;
+  border-color: #ccc;
+  color: #666;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color: #e8e8e8;
+    background-color: #1a1a1a;
+  }
+
+  .step-tab,
+  .card,
+  .step-log,
+  .wizard-footer {
+    background: #262626;
+    border-color: #3a3a3a;
+  }
+
+  button {
+    background: #262626;
+    border-color: #444;
+    color: #e8e8e8;
+  }
+
+  .log-entry {
+    border-color: #3a3a3a;
+  }
+}

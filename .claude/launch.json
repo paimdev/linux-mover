@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "mover-gui-vite",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": ["--prefix", "mover-gui", "run", "dev"],
+      "port": 1420
+    }
+  ]
+}

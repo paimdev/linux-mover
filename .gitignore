@@ -1,0 +1,14 @@
+/target
+
+# Node / Vite
+mover-gui/node_modules
+mover-gui/dist
+mover-gui/dist-ssr
+*.local
+
+# Tauri build output
+mover-gui/src-tauri/target
+mover-gui/src-tauri/gen
+
+# Logs produced by real runs of the tool
+*.log

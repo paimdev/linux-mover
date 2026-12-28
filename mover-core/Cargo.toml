@@ -1,0 +1,15 @@
+[package]
+name = "mover-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Domain logic for migrating a Linux install between disks: discovery, planning, and the dry-run/real step execution engine."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
