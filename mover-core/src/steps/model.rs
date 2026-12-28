@@ -1,9 +1,48 @@
 use serde::{Deserialize, Serialize};
 
+/// CachyOS doesn't use static `/etc/mkinitcpio.d/*.preset` files — they're
+/// generated on demand by this same hook script pacman would normally
+/// trigger on a real kernel install/upgrade. A bare `mkinitcpio -P` inside a
+/// fresh chroot finds no presets to act on and fails outright (confirmed by
+/// a real migration run: "No presets found in /etc/mkinitcpio.d").
+pub(crate) const MKINITCPIO_GENERATE_SCRIPT: &str = r#"for d in /usr/lib/modules/*/; do
+  if [ -f "${d}pkgbase" ]; then
+    echo "${d}vmlinuz"
+  fi
+done | /usr/share/libalpm/scripts/mkinitcpio install"#;
+
+/// Successfully building an initramfs doesn't by itself register a Limine
+/// boot entry inside a chroot the way it does during a live pacman
+/// transaction — confirmed by a real run where mkinitcpio succeeded but
+/// /boot/limine.conf was never created. Add one explicitly per kernel found.
+pub(crate) const LIMINE_ADD_KERNEL_ENTRIES_SCRIPT: &str = r#"for d in /usr/lib/modules/*/; do
+  f="${d}pkgbase"
+  [ -f "$f" ] || continue
+  pkgbase=$(cat "$f")
+  vmlinuz="/boot/vmlinuz-${pkgbase}"
+  initramfs="/boot/initramfs-${pkgbase}.img"
+  if [ -f "$vmlinuz" ] && [ -f "$initramfs" ]; then
+    limine-entry-tool --add-kernel "$pkgbase" "$vmlinuz" "$initramfs" --comment "$pkgbase" || true
+  fi
+done"#;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum FstabFsType {
+    Btrfs { subvol_path: String },
+    Vfat,
+    /// A subvolume that stays on its original disk (e.g. `/home`, left on
+    /// the source drive by choice). Unlike `Btrfs`, its filesystem UUID is
+    /// already concretely known at plan-build time — it's the *source*
+    /// disk's existing UUID, not a new one only discoverable after
+    /// formatting — so it's carried directly in `uuid_placeholder` rather
+    /// than resolved from execution state.
+    BtrfsPassthrough { subvol_path: String },
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FstabEntryPreview {
     pub mountpoint: String,
-    pub subvol_path: String,
+    pub fs_type: FstabFsType,
     pub uuid_placeholder: String,
     pub mount_options: Vec<String>,
 }
@@ -170,14 +209,20 @@ impl Step {
             }
             Step::WriteFstab { entries, .. } => entries
                 .iter()
-                .map(|e| {
-                    format!(
+                .map(|e| match &e.fs_type {
+                    FstabFsType::Btrfs { subvol_path } | FstabFsType::BtrfsPassthrough { subvol_path } => format!(
                         "UUID={} {} btrfs subvol={},{} 0 0",
                         e.uuid_placeholder,
                         e.mountpoint,
-                        e.subvol_path,
+                        subvol_path,
                         e.mount_options.join(",")
-                    )
+                    ),
+                    FstabFsType::Vfat => format!(
+                        "UUID={} {} vfat {} 0 2",
+                        e.uuid_placeholder,
+                        e.mountpoint,
+                        e.mount_options.join(",")
+                    ),
                 })
                 .collect(),
             Step::InstallBootloader {
@@ -187,7 +232,12 @@ impl Step {
                 format!(
                     "echo 'root=UUID=<new-fs-uuid> rootflags=subvol={root_subvol_path} rw' > {chroot_path}/etc/kernel/cmdline"
                 ),
-                format!("arch-chroot {chroot_path} mkinitcpio -P"),
+                format!(
+                    "# if {chroot_path}/etc/default/limine exists, patch its KERNEL_CMDLINE[default] to match \
+                     (it silently overrides /etc/kernel/cmdline with whatever UUID the source system had otherwise)"
+                ),
+                format!("arch-chroot {chroot_path} bash -c '{MKINITCPIO_GENERATE_SCRIPT}'"),
+                format!("arch-chroot {chroot_path} bash -c '{LIMINE_ADD_KERNEL_ENTRIES_SCRIPT}'"),
                 format!("arch-chroot {chroot_path} limine-install"),
             ],
         }
@@ -263,22 +313,33 @@ mod tests {
             entries: vec![
                 FstabEntryPreview {
                     mountpoint: "/".to_string(),
-                    subvol_path: "/@".to_string(),
+                    fs_type: FstabFsType::Btrfs {
+                        subvol_path: "/@".to_string(),
+                    },
                     uuid_placeholder: "<new-fs-uuid>".to_string(),
                     mount_options: vec!["noatime".to_string(), "compress=zstd".to_string()],
                 },
                 FstabEntryPreview {
                     mountpoint: "/var/log".to_string(),
-                    subvol_path: "/@log".to_string(),
+                    fs_type: FstabFsType::Btrfs {
+                        subvol_path: "/@log".to_string(),
+                    },
                     uuid_placeholder: "<new-fs-uuid>".to_string(),
                     mount_options: vec!["noatime".to_string()],
+                },
+                FstabEntryPreview {
+                    mountpoint: "/boot".to_string(),
+                    fs_type: FstabFsType::Vfat,
+                    uuid_placeholder: "<esp-fs-uuid>".to_string(),
+                    mount_options: vec!["umask=0077".to_string()],
                 },
             ],
         };
         let commands = step.commands();
-        assert_eq!(commands.len(), 2);
+        assert_eq!(commands.len(), 3);
         assert!(commands[0].contains("subvol=/@,noatime,compress=zstd"));
         assert!(commands[1].contains("subvol=/@log,noatime"));
+        assert!(commands[2].contains("UUID=<esp-fs-uuid> /boot vfat umask=0077 0 2"));
     }
 
     #[test]
@@ -288,9 +349,14 @@ mod tests {
             root_subvol_path: "/@".to_string(),
         };
         let commands = step.commands();
-        assert!(commands.iter().any(|c| c.contains("mkinitcpio -P")));
+        // Not a bare `mkinitcpio -P`: CachyOS has no static presets for it
+        // to act on, so this must drive the same per-kernel install script
+        // a real pacman kernel upgrade would trigger.
+        assert!(commands.iter().any(|c| c.contains("mkinitcpio") && c.contains("install")));
+        assert!(commands.iter().any(|c| c.contains("limine-entry-tool") && c.contains("--add-kernel")));
         assert!(commands.iter().any(|c| c.contains("limine-install")));
         assert!(commands.iter().any(|c| c.contains("rootflags=subvol=/@")));
+        assert!(commands.iter().any(|c| c.contains("etc/default/limine")));
     }
 
     #[test]

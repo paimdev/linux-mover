@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use anyhow::Result;
 
 pub use build::build_plan;
-pub use model::{MigrationPlan, SelectedSubvolume};
+pub use model::{MigrationPlan, PassthroughSubvolume, SelectedSubvolume};
 pub use validate::{
     check_destination_not_protected, check_fit, validate_plan, FitReport, ProtectedDiskViolation,
     ValidationReport, DEFAULT_CAPACITY_HEADROOM_RATIO,

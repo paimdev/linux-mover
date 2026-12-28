@@ -94,6 +94,7 @@ fn real_run_partitions_formats_and_copies_onto_a_loopback_disk() {
     let plan = MigrationPlan {
         destination_disk_path: loop_device.path.clone(),
         esp_size_bytes: 64 * 1024 * 1024,
+        passthrough_subvolumes: vec![],
         selected_subvolumes: vec![
             SelectedSubvolume {
                 subvol_path: "/@".to_string(),
@@ -151,6 +152,20 @@ fn real_run_partitions_formats_and_copies_onto_a_loopback_disk() {
         .unwrap();
     let real_uuid = String::from_utf8(blkid_output.stdout).unwrap().trim().to_string();
     assert!(fstab.contains(&real_uuid), "fstab doesn't contain the real blkid UUID {real_uuid}:\n{fstab}");
+
+    // The ESP must be in fstab too, with its own (different) filesystem
+    // UUID — otherwise /boot stays an empty directory on the live system
+    // instead of the real EFI System Partition.
+    let esp_partition = format!("{}p1", loop_device.path);
+    let esp_blkid_output = Command::new("blkid")
+        .args(["-s", "UUID", "-o", "value", &esp_partition])
+        .output()
+        .unwrap();
+    let esp_uuid = String::from_utf8(esp_blkid_output.stdout).unwrap().trim().to_string();
+    assert!(
+        fstab.contains(&format!("UUID={esp_uuid} /boot vfat")),
+        "fstab missing the ESP /boot entry with its own UUID {esp_uuid}:\n{fstab}"
+    );
 
     run("umount", &[verify_mount.to_str().unwrap()]);
 

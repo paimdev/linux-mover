@@ -2,11 +2,12 @@ use anyhow::Result;
 
 use crate::plan::MigrationPlan;
 use crate::steps::disk_paths::partition_device_path;
-use crate::steps::model::{FstabEntryPreview, Step};
+use crate::steps::model::{FstabEntryPreview, FstabFsType, Step};
 
 const SCRATCH_ROOT: &str = "/mnt/linux-mover";
 const ROOT_SUBVOL_PATH: &str = "/@";
 const NEW_FS_UUID_PLACEHOLDER: &str = "<new-fs-uuid>";
+const ESP_UUID_PLACEHOLDER: &str = "<esp-fs-uuid>";
 const MIB: u64 = 1024 * 1024;
 /// First partition starts 1MiB in, matching the convention most
 /// partitioning tools (and their defaults) use for alignment.
@@ -116,12 +117,14 @@ pub fn build_steps(plan: &MigrationPlan) -> Result<Vec<Step>> {
         options: Some(format!("subvol={ROOT_SUBVOL_PATH}")),
     });
 
-    let entries = plan
+    let mut entries: Vec<FstabEntryPreview> = plan
         .selected_subvolumes
         .iter()
         .map(|s| FstabEntryPreview {
             mountpoint: s.mountpoint.clone(),
-            subvol_path: s.subvol_path.clone(),
+            fs_type: FstabFsType::Btrfs {
+                subvol_path: s.subvol_path.clone(),
+            },
             uuid_placeholder: NEW_FS_UUID_PLACEHOLDER.to_string(),
             mount_options: s
                 .mount_options
@@ -131,6 +134,34 @@ pub fn build_steps(plan: &MigrationPlan) -> Result<Vec<Step>> {
                 .collect(),
         })
         .collect();
+    // Anything left on its original disk still needs to actually be mounted
+    // there — most importantly /home: without an entry for it, nothing
+    // after migration ever points at it, so a login session has no home
+    // directory and fails outright (confirmed by a real migration run).
+    entries.extend(plan.passthrough_subvolumes.iter().map(|s| FstabEntryPreview {
+        mountpoint: s.mountpoint.clone(),
+        fs_type: FstabFsType::BtrfsPassthrough {
+            subvol_path: s.subvol_path.clone(),
+        },
+        uuid_placeholder: s.filesystem_uuid.clone(),
+        mount_options: s
+            .mount_options
+            .iter()
+            .filter(|o| !o.starts_with("subvol") && *o != "rw")
+            .cloned()
+            .collect(),
+    }));
+    // Without this, the destination's fstab never mounts the EFI System
+    // Partition at /boot — it stays an empty directory on the root
+    // subvolume, so later bootloader/kernel updates silently write to the
+    // wrong place instead of the real ESP (caught by the ESP actually going
+    // unmounted-forever after a real migration run).
+    entries.push(FstabEntryPreview {
+        mountpoint: "/boot".to_string(),
+        fs_type: FstabFsType::Vfat,
+        uuid_placeholder: ESP_UUID_PLACEHOLDER.to_string(),
+        mount_options: vec!["umask=0077".to_string()],
+    });
     steps.push(Step::WriteFstab {
         fstab_path: format!("{root_scratch_mount}/etc/fstab"),
         entries,
@@ -165,6 +196,7 @@ mod tests {
         MigrationPlan {
             destination_disk_path: "/dev/nvme0n1".to_string(),
             esp_size_bytes: 4_000_000_000,
+            passthrough_subvolumes: vec![],
             selected_subvolumes: subvols
                 .into_iter()
                 .map(|p| SelectedSubvolume {
@@ -244,8 +276,58 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert_eq!(fstab.len(), 1);
-        assert_eq!(fstab[0].mount_options, vec!["noatime".to_string(), "compress=zstd:3".to_string()]);
+        let root_entry = fstab.iter().find(|e| e.mountpoint == "/").unwrap();
+        assert_eq!(root_entry.mount_options, vec!["noatime".to_string(), "compress=zstd:3".to_string()]);
+    }
+
+    #[test]
+    fn fstab_includes_a_passthrough_entry_for_subvolumes_left_on_their_original_disk() {
+        let mut plan = plan_with(vec!["/@"]);
+        plan.passthrough_subvolumes = vec![crate::plan::PassthroughSubvolume {
+            subvol_path: "/@home".to_string(),
+            mountpoint: "/home".to_string(),
+            source_device: "/dev/sda2".to_string(),
+            filesystem_uuid: "old-disk-uuid".to_string(),
+            mount_options: vec!["rw".to_string(), "noatime".to_string(), "compress=zstd".to_string()],
+        }];
+        let steps = build_steps(&plan).unwrap();
+        let fstab = steps
+            .iter()
+            .find_map(|s| match s {
+                Step::WriteFstab { entries, .. } => Some(entries.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let home_entry = fstab
+            .iter()
+            .find(|e| e.mountpoint == "/home")
+            .expect("fstab must include a passthrough entry for /home");
+        assert_eq!(home_entry.uuid_placeholder, "old-disk-uuid");
+        assert_eq!(home_entry.mount_options, vec!["noatime".to_string(), "compress=zstd".to_string()]);
+        assert_eq!(
+            home_entry.fs_type,
+            FstabFsType::BtrfsPassthrough {
+                subvol_path: "/@home".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn fstab_always_includes_an_esp_entry_mounted_at_boot() {
+        let plan = plan_with(vec!["/@"]);
+        let steps = build_steps(&plan).unwrap();
+        let fstab = steps
+            .iter()
+            .find_map(|s| match s {
+                Step::WriteFstab { entries, .. } => Some(entries.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let esp_entry = fstab
+            .iter()
+            .find(|e| e.mountpoint == "/boot")
+            .expect("fstab must mount the ESP at /boot — otherwise bootloader updates silently miss it");
+        assert_eq!(esp_entry.fs_type, FstabFsType::Vfat);
     }
 
     #[test]

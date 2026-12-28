@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use anyhow::{Context, Result};
 
 use crate::model::DiscoveryReport;
-use crate::plan::model::{MigrationPlan, SelectedSubvolume};
+use crate::plan::model::{MigrationPlan, PassthroughSubvolume, SelectedSubvolume};
 
 /// Builds a `MigrationPlan` from already-known subvolume sizes (keyed by
 /// mountpoint). Pure and unit-testable — the actual `du` calls to produce
@@ -39,10 +39,36 @@ pub fn build_plan(
             estimated_bytes,
         });
     }
+    // Anything sharing the root's filesystem that wasn't selected still
+    // needs to end up mounted *somewhere* on the destination system (most
+    // importantly /home: without it, nothing copied from the source's /etc
+    // ever points there, and a login session has no home directory to use
+    // at all). It stays on its original disk, so it gets a passthrough
+    // fstab entry back to where it already lives instead of being migrated.
+    let root_subvol = report
+        .btrfs_subvolumes
+        .iter()
+        .find(|s| s.mountpoint == "/")
+        .context("no subvolume mounted at / was found")?;
+    let passthrough_subvolumes = report
+        .btrfs_subvolumes
+        .iter()
+        .filter(|s| s.filesystem_uuid == root_subvol.filesystem_uuid)
+        .filter(|s| !selected_paths.iter().any(|p| p == &s.subvol_path))
+        .map(|s| PassthroughSubvolume {
+            subvol_path: s.subvol_path.clone(),
+            mountpoint: s.mountpoint.clone(),
+            source_device: s.source_device.clone(),
+            filesystem_uuid: s.filesystem_uuid.clone(),
+            mount_options: s.mount_options.clone(),
+        })
+        .collect();
+
     Ok(MigrationPlan {
         destination_disk_path: destination_disk_path.to_string(),
         esp_size_bytes,
         selected_subvolumes,
+        passthrough_subvolumes,
     })
 }
 
@@ -52,12 +78,16 @@ mod tests {
     use crate::model::{BtrfsSubvolume, Disk, Partition};
 
     fn subvol(subvol_path: &str, mountpoint: &str) -> BtrfsSubvolume {
+        subvol_on_fs(subvol_path, mountpoint, "uuid-1")
+    }
+
+    fn subvol_on_fs(subvol_path: &str, mountpoint: &str, filesystem_uuid: &str) -> BtrfsSubvolume {
         BtrfsSubvolume {
             subvol_path: subvol_path.to_string(),
             subvol_id: 1,
             mountpoint: mountpoint.to_string(),
             source_device: "/dev/sda2".to_string(),
-            filesystem_uuid: "uuid-1".to_string(),
+            filesystem_uuid: filesystem_uuid.to_string(),
             mount_options: vec!["compress=zstd:3".to_string()],
             filesystem_size_bytes: 1000,
             filesystem_used_bytes: 500,
@@ -102,6 +132,20 @@ mod tests {
             plan.selected_subvolumes[0].mount_options,
             vec!["compress=zstd:3".to_string()]
         );
+        assert_eq!(plan.passthrough_subvolumes.len(), 1);
+        assert_eq!(plan.passthrough_subvolumes[0].subvol_path, "/@home");
+        assert_eq!(plan.passthrough_subvolumes[0].mountpoint, "/home");
+    }
+
+    #[test]
+    fn passthrough_excludes_subvolumes_on_a_different_filesystem() {
+        let report = report_with_boot(vec![
+            subvol("/@", "/"),
+            subvol_on_fs("/", "/mnt/storage", "unrelated-disk-uuid"),
+        ]);
+        let sizes = HashMap::from([("/".to_string(), 90u64)]);
+        let plan = build_plan(&report, &["/@".to_string()], "/dev/nvme0n1", &sizes).unwrap();
+        assert!(plan.passthrough_subvolumes.is_empty());
     }
 
     #[test]

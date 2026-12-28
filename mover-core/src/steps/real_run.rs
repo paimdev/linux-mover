@@ -4,15 +4,18 @@ use std::process::Command;
 use anyhow::{Context, Result};
 
 use crate::logging::{LogEvent, Logger};
-use crate::steps::model::{FstabEntryPreview, Step};
+use crate::steps::model::{
+    FstabEntryPreview, FstabFsType, Step, LIMINE_ADD_KERNEL_ENTRIES_SCRIPT, MKINITCPIO_GENERATE_SCRIPT,
+};
 
-/// State threaded through a real run: the destination's new filesystem UUID
-/// is only known after `FormatBtrfs` actually runs, but `WriteFstab` and
-/// `InstallBootloader` both need it — the plan only carries a placeholder
-/// since it's built before the filesystem exists.
+/// State threaded through a real run: the destination's new filesystem UUIDs
+/// are only known after `FormatBtrfs`/`FormatVfat` actually run, but
+/// `WriteFstab` and `InstallBootloader` need them — the plan only carries
+/// placeholders since it's built before either filesystem exists.
 #[derive(Default)]
 struct ExecutionState {
     new_fs_uuid: Option<String>,
+    esp_fs_uuid: Option<String>,
 }
 
 /// Executes every step for real, in order, bailing out (and logging an
@@ -85,16 +88,57 @@ fn create_parent_dir(path: &str) -> Result<()> {
     Ok(())
 }
 
-fn render_fstab(entries: &[FstabEntryPreview], uuid: &str) -> String {
+/// Replaces a `KERNEL_CMDLINE[default]` line in `/etc/default/limine`'s
+/// content with `new_cmdline`, leaving every other line untouched. If no
+/// such line exists, the content is returned unchanged — `/etc/kernel/
+/// cmdline` is already authoritative in that case, nothing to override.
+///
+/// This file is copied verbatim from the source system, which can hardcode
+/// a stale cmdline (with the *old* disk's UUID) that silently overrides the
+/// freshly-written `/etc/kernel/cmdline` — confirmed by a real migration
+/// where the generated boot entry kept booting the old UUID until this was
+/// found and patched by hand.
+fn patch_kernel_cmdline_default(content: &str, new_cmdline: &str) -> String {
+    let patched = content
+        .lines()
+        .map(|line| {
+            if line.trim_start().starts_with("KERNEL_CMDLINE[default]") {
+                format!("KERNEL_CMDLINE[default]+=\"{new_cmdline}\"")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("{patched}\n")
+}
+
+fn render_fstab(entries: &[FstabEntryPreview], root_uuid: &str, esp_uuid: Option<&str>) -> Result<String> {
     entries
         .iter()
-        .map(|e| {
-            format!(
-                "UUID={uuid} {} btrfs subvol={},{} 0 0\n",
+        .map(|e| match &e.fs_type {
+            FstabFsType::Btrfs { subvol_path } => Ok(format!(
+                "UUID={root_uuid} {} btrfs subvol={subvol_path},{} 0 0\n",
                 e.mountpoint,
-                e.subvol_path,
                 e.mount_options.join(",")
-            )
+            )),
+            FstabFsType::Vfat => {
+                let uuid = esp_uuid.context("no ESP filesystem UUID known yet — FormatVfat must run before WriteFstab")?;
+                Ok(format!(
+                    "UUID={uuid} {} vfat {} 0 2\n",
+                    e.mountpoint,
+                    e.mount_options.join(",")
+                ))
+            }
+            // Already a concrete, real UUID set at plan-build time (the
+            // source disk's own, existing filesystem) - never a runtime
+            // placeholder, so no lookup against execution state is needed.
+            FstabFsType::BtrfsPassthrough { subvol_path } => Ok(format!(
+                "UUID={} {} btrfs subvol={subvol_path},{} 0 0\n",
+                e.uuid_placeholder,
+                e.mountpoint,
+                e.mount_options.join(",")
+            )),
         })
         .collect()
 }
@@ -121,7 +165,11 @@ fn execute_one(step: &Step, state: &mut ExecutionState) -> Result<()> {
             run("partprobe", &[disk.as_str()])?;
             run("udevadm", &["settle"])
         }
-        Step::FormatVfat { partition, label } => run("mkfs.vfat", &["-F32", "-n", label, partition]),
+        Step::FormatVfat { partition, label } => {
+            run("mkfs.vfat", &["-F32", "-n", label, partition])?;
+            state.esp_fs_uuid = Some(blkid_uuid(partition)?);
+            Ok(())
+        }
         Step::FormatBtrfs { partition, label } => {
             run("mkfs.btrfs", &["-f", "-L", label, partition])?;
             state.new_fs_uuid = Some(blkid_uuid(partition)?);
@@ -158,8 +206,8 @@ fn execute_one(step: &Step, state: &mut ExecutionState) -> Result<()> {
                 .as_deref()
                 .context("no destination filesystem UUID known yet — FormatBtrfs must run before WriteFstab")?;
             create_parent_dir(fstab_path)?;
-            fs::write(fstab_path, render_fstab(entries, uuid))
-                .with_context(|| format!("failed to write {fstab_path}"))
+            let content = render_fstab(entries, uuid, state.esp_fs_uuid.as_deref())?;
+            fs::write(fstab_path, content).with_context(|| format!("failed to write {fstab_path}"))
         }
         Step::InstallBootloader {
             chroot_path,
@@ -169,11 +217,29 @@ fn execute_one(step: &Step, state: &mut ExecutionState) -> Result<()> {
                 .new_fs_uuid
                 .as_deref()
                 .context("no destination filesystem UUID known yet — FormatBtrfs must run before InstallBootloader")?;
+            let cmdline = format!("root=UUID={uuid} rootflags=subvol={root_subvol_path} rw");
             let cmdline_path = format!("{chroot_path}/etc/kernel/cmdline");
-            let cmdline = format!("root=UUID={uuid} rootflags=subvol={root_subvol_path} rw\n");
             create_parent_dir(&cmdline_path)?;
-            fs::write(&cmdline_path, cmdline).with_context(|| format!("failed to write {cmdline_path}"))?;
-            run("arch-chroot", &[chroot_path.as_str(), "mkinitcpio", "-P"])?;
+            fs::write(&cmdline_path, format!("{cmdline}\n"))
+                .with_context(|| format!("failed to write {cmdline_path}"))?;
+
+            let limine_default_path = format!("{chroot_path}/etc/default/limine");
+            if std::path::Path::new(&limine_default_path).exists() {
+                let content = fs::read_to_string(&limine_default_path)
+                    .with_context(|| format!("failed to read {limine_default_path}"))?;
+                let patched = patch_kernel_cmdline_default(&content, &cmdline);
+                fs::write(&limine_default_path, patched)
+                    .with_context(|| format!("failed to write {limine_default_path}"))?;
+            }
+
+            run(
+                "arch-chroot",
+                &[chroot_path.as_str(), "bash", "-c", MKINITCPIO_GENERATE_SCRIPT],
+            )?;
+            run(
+                "arch-chroot",
+                &[chroot_path.as_str(), "bash", "-c", LIMINE_ADD_KERNEL_ENTRIES_SCRIPT],
+            )?;
             run("arch-chroot", &[chroot_path.as_str(), "limine-install"])
         }
     }
@@ -184,25 +250,70 @@ mod tests {
     use super::*;
 
     #[test]
+    fn patch_kernel_cmdline_default_replaces_an_existing_line() {
+        // Regression test: on a real run, this file was copied verbatim
+        // from the source and kept overriding /etc/kernel/cmdline with the
+        // *old* disk's UUID even after that file was correctly updated.
+        let content = "ESP_PATH=\"/boot\"\nKERNEL_CMDLINE[default]+=\"quiet rw root=UUID=old-uuid\"\nBOOT_ORDER=\"*, *lts\"\n";
+        let patched = patch_kernel_cmdline_default(content, "root=UUID=new-uuid rootflags=subvol=/@ rw");
+        assert!(patched.contains("KERNEL_CMDLINE[default]+=\"root=UUID=new-uuid rootflags=subvol=/@ rw\""));
+        assert!(!patched.contains("old-uuid"));
+        assert!(patched.contains("ESP_PATH=\"/boot\""));
+        assert!(patched.contains("BOOT_ORDER=\"*, *lts\""));
+    }
+
+    #[test]
+    fn patch_kernel_cmdline_default_is_a_no_op_without_a_matching_line() {
+        let content = "ESP_PATH=\"/boot\"\nBOOT_ORDER=\"*, *lts\"\n";
+        let patched = patch_kernel_cmdline_default(content, "root=UUID=new-uuid rw");
+        assert!(!patched.contains("new-uuid"));
+        assert!(patched.contains("ESP_PATH=\"/boot\""));
+        assert!(patched.contains("BOOT_ORDER=\"*, *lts\""));
+    }
+
+    #[test]
     fn render_fstab_substitutes_the_real_uuid_for_every_entry() {
         let entries = vec![
             FstabEntryPreview {
                 mountpoint: "/".to_string(),
-                subvol_path: "/@".to_string(),
+                fs_type: FstabFsType::Btrfs {
+                    subvol_path: "/@".to_string(),
+                },
                 uuid_placeholder: "<new-fs-uuid>".to_string(),
                 mount_options: vec!["noatime".to_string(), "compress=zstd".to_string()],
             },
             FstabEntryPreview {
                 mountpoint: "/var/log".to_string(),
-                subvol_path: "/@log".to_string(),
+                fs_type: FstabFsType::Btrfs {
+                    subvol_path: "/@log".to_string(),
+                },
                 uuid_placeholder: "<new-fs-uuid>".to_string(),
                 mount_options: vec!["noatime".to_string()],
             },
+            FstabEntryPreview {
+                mountpoint: "/boot".to_string(),
+                fs_type: FstabFsType::Vfat,
+                uuid_placeholder: "<esp-fs-uuid>".to_string(),
+                mount_options: vec!["umask=0077".to_string()],
+            },
         ];
-        let content = render_fstab(&entries, "real-uuid-1234");
+        let content = render_fstab(&entries, "real-uuid-1234", Some("esp-uuid-5678")).unwrap();
         assert!(content.contains("UUID=real-uuid-1234 / btrfs subvol=/@,noatime,compress=zstd 0 0"));
         assert!(content.contains("UUID=real-uuid-1234 /var/log btrfs subvol=/@log,noatime 0 0"));
+        assert!(content.contains("UUID=esp-uuid-5678 /boot vfat umask=0077 0 2"));
         assert!(!content.contains("<new-fs-uuid>"));
+        assert!(!content.contains("<esp-fs-uuid>"));
+    }
+
+    #[test]
+    fn render_fstab_errors_on_a_vfat_entry_without_an_esp_uuid() {
+        let entries = vec![FstabEntryPreview {
+            mountpoint: "/boot".to_string(),
+            fs_type: FstabFsType::Vfat,
+            uuid_placeholder: "<esp-fs-uuid>".to_string(),
+            mount_options: vec!["umask=0077".to_string()],
+        }];
+        assert!(render_fstab(&entries, "real-uuid-1234", None).is_err());
     }
 
     #[test]
